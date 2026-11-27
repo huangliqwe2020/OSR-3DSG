@@ -1,0 +1,23 @@
+{
+  "sampling": "concat_shuffle: each subgraph once per epoch",
+  "ssg_graphs": 4393,
+  "sources": [
+    {
+      "dataset": "scannet",
+      "audit_manifest": "/home/honsen/work1/TIP_JE3DSG_JEPA_DINO_Barlow_src_new_20261112_175230/TIP_JE3DSG_code_weights_20261112_175230/pretrain/local_setup_20261112/restore_reference/scannet_sparse_audit.json",
+      "audit_manifest_sha256": "4652e0d81e5e76e7d9946bf79ed57979c2a46c9fb82970bd6563eece90c2de6a",
+      "max_edges": 256,
+      "graphs": 2790
+    }
+  ],
+  "total_graphs": 7183,
+  "semantic_labels_used": false,
+  "offline_augmented_scenes": false,
+  "validation": "3DSSG validation graphs included in pretraining; in-sample monitoring",
+  "ssg_train_graphs": 3845,
+  "ssg_validation_graphs": 548,
+  "evaluation_overlaps_pretraining": true,
+  "scannet_graphs": 2790,
+  "audit_manifest": "/home/honsen/work1/TIP_JE3DSG_JEPA_DINO_Barlow_src_new_20261112_175230/TIP_JE3DSG_code_weights_20261112_175230/pretrain/local_setup_20261112/restore_reference/scannet_sparse_audit.json",
+  "audit_manifest_sha256": "4652e0d81e5e76e7d9946bf79ed57979c2a46c9fb82970bd6563eece90c2de6a"
+}
