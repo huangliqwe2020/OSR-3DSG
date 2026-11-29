@@ -26,7 +26,8 @@ from src.pretrain.auxiliary_budget import (
     AuxiliaryGradientBudget, partial_order_schedule)
 from src.pretrain.training_schedule import (learning_rate_scale,
     scheduled_direction_weight, scheduled_barlow_weights,
-    scheduled_dino_edge_hard_fraction, scheduled_teacher_mmg_residual_weight)
+    scheduled_dino_edge_hard_fraction, scheduled_teacher_mmg_residual_weight,
+    scheduled_spectral_anchor_angles)
 
 
 def seed_all(s):
@@ -781,6 +782,7 @@ def summarize_training_metrics(logs, objective_cfg, effective_weights=None):
             result[key] = float(logs[key])
     for source, name, key, default in (
             ('object_post', f'{prefix}_object', 'object', 1.0),
+            ('object_raw_dino', 'dino_object_raw', 'object_raw_dino', 0.0),
             ('edge_invariant', f'{prefix}_relation', 'edge', 1.0),
             ('edge_raw_dino', 'dino_relation_raw', 'edge_raw_dino', 0.0),
             ('object_latent_prediction', 'jepa_object', 'object_latent',
@@ -799,7 +801,8 @@ def summarize_training_metrics(logs, objective_cfg, effective_weights=None):
             ('raw_variance', 'raw_variance', 'raw_variance', objective_cfg.get('raw_variance_weight', 10.0)),
             ('raw_vcr_variance', 'raw_vcr_variance', 'raw_vcr_variance', objective_cfg.get('raw_vcr_variance_weight', 0.0)),
             ('raw_vcr_covariance', 'raw_vcr_covariance', 'raw_vcr_covariance', objective_cfg.get('raw_vcr_covariance_weight', 0.0)),
-            ('intra_scene_energy', 'intra_scene_energy', 'intra_scene_energy', objective_cfg.get('intra_scene_energy_weight', 0.0))):
+            ('intra_scene_energy', 'intra_scene_energy', 'intra_scene_energy', objective_cfg.get('intra_scene_energy_weight', 0.0)),
+            ('raw_mean_anchor', 'raw_mean_anchor', 'raw_mean_anchor', objective_cfg.get('raw_mean_anchor_weight', 0.0))):
         weight = float(weights.get(key, default))
         if weight != 0.0 and source in logs:
             result[name] = float(logs[source])
@@ -826,6 +829,54 @@ def summarize_training_metrics(logs, objective_cfg, effective_weights=None):
     return result
 
 
+def summarize_console_train_metrics(logs, objective_cfg, effective_weights=None):
+    """Compact console readout: total loss + primary JEPA and DINO losses only.
+
+    Regularizers, masked/visible sub-breakdowns and pair counts are logged to
+    train_metrics_detail.jsonl and jepa_diagnostics.jsonl instead.
+    """
+    weights = (objective_cfg.get('loss_weights', {}) if effective_weights is None
+               else effective_weights)
+    family = objective_cfg.get('cross_view_alignment', 'dino')
+    result = {'loss': float(logs['loss'])}
+    if float(weights.get('object_latent', objective_cfg.get('object_latent_weight', 0.0))) != 0.0:
+        key = ('object_latent_prediction_unweighted'
+               if objective_cfg.get('object_jepa_scope', 'masked') == 'all'
+               and 'object_latent_prediction_unweighted' in logs
+               else 'object_latent_prediction')
+        if key in logs:
+            result['jepa_object'] = float(logs[key])
+    if float(weights.get('edge_latent', objective_cfg.get('edge_latent_weight', 0.0))) != 0.0:
+        if 'edge_latent_prediction' in logs:
+            result['jepa_relation'] = float(logs['edge_latent_prediction'])
+    if float(weights.get('object_pre', objective_cfg.get('object_pre_weight', 0.0))) != 0.0:
+        if 'object_pre' in logs:
+            result['object_pre'] = float(logs['object_pre'])
+    if family == 'dino':
+        # Always surface DINO losses when DINO alignment is configured (0.0
+        # while dino_schedule is waiting before start_epoch).
+        result['dino_object'] = float(logs.get('object_post', 0.0))
+        if (float(objective_cfg.get('object_raw_dino_weight', 0.0)) > 0.0
+                or float(objective_cfg.get('loss_weights', {}).get('object_raw_dino', 0.0)) > 0.0):
+            result['dino_object_raw'] = float(logs.get('object_raw_dino', 0.0))
+        result['dino_relation'] = float(logs.get('edge_invariant', 0.0))
+        if (float(objective_cfg.get('edge_raw_dino_weight', 0.0)) > 0.0
+                or float(objective_cfg.get('loss_weights', {}).get('edge_raw_dino', 0.0)) > 0.0):
+            result['dino_relation_raw'] = float(logs.get('edge_raw_dino', 0.0))
+    elif family == 'barlow_twins':
+        if float(weights.get('object', 0.0)) != 0.0 and 'object_post' in logs:
+            result['barlow_object'] = float(logs['object_post'])
+        if float(weights.get('edge', 0.0)) != 0.0 and 'edge_invariant' in logs:
+            result['barlow_relation'] = float(logs['edge_invariant'])
+    if objective_cfg.get('direction_target_mode') == 'partial_order':
+        if float(logs.get('direction_weight_applied', 0.0)) > 0.0:
+            result['direction_order_hinge'] = float(logs['direction_order_hinge'])
+    elif float(weights.get('direction', objective_cfg.get('direction_weight', 0.0))) > 0.0:
+        if 'direction' in logs:
+            result['direction'] = float(logs['direction'])
+    return result
+
+
 def summarize_probe_metrics(probe):
     """Summarize clustering and the TSSA Edge collapse checks."""
     result = {'epoch': probe.get('epoch'),
@@ -846,8 +897,9 @@ def summarize_probe_metrics(probe):
                 if value is not None:
                     result[f'{name}_{metric}'] = value
         return result
-    edge_groups = probe.get('direction_classifier_mode') in ('dual_projector', 'cosine_axes')
+    edge_groups = probe.get('direction_classifier_mode') in ('dual_projector', 'cosine_axes', 'raw_axes')
     groups = ((('object_post_mmg', 'object'),
+               ('edge_post_mmg', 'relation'),
                ('edge_directional_post_mmg', 'direction'),
                ('edge_semantic_invariant_post_mmg', 'semantic')) if edge_groups else
               (('object_post_mmg', 'object'), ('edge_post_mmg', 'relation')))
@@ -1290,6 +1342,7 @@ def main():
     augmentation_cfg = pretrain_config.get('augmentation', {})
     edge_curriculum = train_cfg.get('dino_edge_curriculum')
     teacher_residual_schedule = train_cfg.get('teacher_mmg_residual_schedule')
+    spectral_anchor_schedule = train_cfg.get('spectral_anchor_schedule')
     if edge_curriculum is not None:
         scheduled_dino_edge_hard_fraction(0, edge_curriculum)
         if (objective_cfg.get('cross_view_alignment', 'dino') != 'dino'
@@ -1432,6 +1485,8 @@ def main():
         barlow_require_visible_endpoints=objective_cfg.get('barlow_require_visible_endpoints', False),
         jepa_diagnostics=objective_cfg.get('jepa_diagnostics', False),
         dino_visible_pairs_only=objective_cfg.get('dino_visible_pairs_only', False),
+        dino_teacher_norm=objective_cfg.get('dino_teacher_norm', 'centering'),
+        dino_sinkhorn_iters=objective_cfg.get('dino_sinkhorn_iters', 3),
         dino_edge_curriculum=edge_curriculum is not None,
         dino_edge_min_visible_endpoints=objective_cfg.get('dino_edge_min_visible_endpoints', 0),
         topology_masking_mode=objective_cfg.get('topology_masking_mode', 'edge_drop'),
@@ -1447,6 +1502,7 @@ def main():
         object_pre_latent_weight=objective_cfg.get('object_pre_latent_weight', 0.0),
         object_pre_latent_scope=objective_cfg.get('object_pre_latent_scope', 'all'),
         edge_pre_latent_weight=objective_cfg.get('edge_pre_latent_weight', 0.0),
+        object_raw_dino_weight=objective_cfg.get('object_raw_dino_weight', 0.0),
         edge_raw_dino_weight=objective_cfg.get('edge_raw_dino_weight', 0.0),
         student_mmg_residual=train_cfg.get('student_mmg_residual', True),
         direction_classifier_mode=objective_cfg.get('direction_classifier_mode', 'cardinal'),
@@ -1469,6 +1525,7 @@ def main():
         raw_vcr_covariance_weight=objective_cfg.get('raw_vcr_covariance_weight', 0.0),
         intra_scene_energy_weight=objective_cfg.get('intra_scene_energy_weight', 0.0),
         intra_scene_energy_rho=objective_cfg.get('intra_scene_energy_rho', 0.85),
+        raw_mean_anchor_weight=objective_cfg.get('raw_mean_anchor_weight', 0.0),
         object_pre_weight=objective_cfg.get('object_pre_weight', 0.5),
         object_raw_transport_weight=objective_cfg.get(
             'object_raw_transport_weight', 0.0),
@@ -1558,6 +1615,14 @@ def main():
         append_jsonl(training_state_path, {
             'event': 'teacher_mmg_residual_schedule', 'total_epochs': scheduler_total_epochs,
             **teacher_residual_schedule})
+    if spectral_anchor_schedule is not None:
+        n0, e0 = scheduled_spectral_anchor_angles(0, spectral_anchor_schedule)
+        pre.student_mmg.set_spectral_anchor_angles(n0, e0)
+        pre.teacher_mmg.set_spectral_anchor_angles(n0, e0)
+        append_jsonl(training_state_path, {
+            'event': 'spectral_anchor_schedule',
+            'initial_node_theta': n0, 'initial_edge_theta': e0,
+            **spectral_anchor_schedule})
 
     if a.initial_weights:
         from tools.weight_io import load_pretrain_weights
@@ -1670,8 +1735,8 @@ def main():
             'disabled_heads_not_executed': True})
     direction_control_path = os.path.join(a.output, a.exp, 'direction_control.json')
     if direction_schedule is not None:
-        if partial_schedule is not None or pre.direction_target_mode != 'partial_order':
-            raise ValueError('Delayed direction requires partial_order without the slow-EMA schedule')
+        if partial_schedule is not None or pre.direction_target_mode not in ('partial_order', 'bbox_multilabel'):
+            raise ValueError('Delayed direction requires partial_order or bbox_multilabel without slow-EMA schedule')
         scheduled_direction_weight(0, direction_schedule)
         os.makedirs(os.path.dirname(direction_control_path), exist_ok=True)
         if not os.path.exists(direction_control_path):
@@ -1751,6 +1816,7 @@ def main():
     probe_path = os.path.join(a.output, a.exp, 'online_cluster_probe.jsonl')
     os.makedirs(os.path.dirname(probe_path), exist_ok=True)
     diagnostic_path = os.path.join(a.output, a.exp, 'jepa_diagnostics.jsonl')
+    detail_metrics_path = os.path.join(a.output, a.exp, 'train_metrics_detail.jsonl')
     if a.resume:
         checkpoint = torch.load(a.resume, map_location='cpu', weights_only=False)
         previous_clustering_backend = checkpoint['pretrain_config'].get(
@@ -1817,6 +1883,8 @@ def main():
     else:
         # A fresh run must not append metrics from an incompatible/older run.
         with open(probe_path, 'w'):
+            pass
+        with open(detail_metrics_path, 'w'):
             pass
         if pre.jepa_diagnostics:
             with open(diagnostic_path, 'w'):
@@ -1893,6 +1961,14 @@ def main():
         append_jsonl(training_state_path, {
             'event': 'teacher_mmg_residual_weight', 'epoch': epoch + 1,
             'weight': teacher_context_weight})
+      if spectral_anchor_schedule is not None:
+        node_theta, edge_theta = scheduled_spectral_anchor_angles(
+            epoch, spectral_anchor_schedule)
+        pre.student_mmg.set_spectral_anchor_angles(node_theta, edge_theta)
+        pre.teacher_mmg.set_spectral_anchor_angles(node_theta, edge_theta)
+        append_jsonl(training_state_path, {
+            'event': 'spectral_anchor_angles', 'epoch': epoch + 1,
+            'node_theta': node_theta, 'edge_theta': edge_theta})
       if edge_curriculum is not None:
         fraction = scheduled_dino_edge_hard_fraction(epoch, edge_curriculum)
         pre.set_dino_edge_hard_fraction(fraction)
@@ -2135,14 +2211,19 @@ def main():
             opt.zero_grad(set_to_none=True)
             if should_log:
                 train_log = summarize_training_metrics(logs, objective_cfg, epoch_loss_weights)
+                console_log = summarize_console_train_metrics(logs, objective_cfg, epoch_loss_weights)
+                append_jsonl(detail_metrics_path, {
+                    'epoch': epoch + 1, 'update': iteration, **train_log})
                 append_jsonl(training_state_path, {
                     'event': 'training_update', 'epoch': epoch + 1, 'update': iteration,
                     'base_lr': a.lr * lr_scale, 'teacher_momentum': teacher_momentum,
                     'direction_weight': pre.direction_weight,
                     'barlow_object_weight': epoch_loss_weights.get('object', 0.0) if pre.cross_view_alignment == 'barlow_twins' else 0.,
                     'dino_object_weight': epoch_loss_weights.get('object', 0.0) if pre.cross_view_alignment == 'dino' else 0.,
+                    'dino_object_raw_weight': epoch_loss_weights.get('object_raw_dino', 0.0) if pre.cross_view_alignment == 'dino' else 0.,
                     'barlow_edge_weight': epoch_loss_weights.get('edge', 0.0) if pre.cross_view_alignment == 'barlow_twins' else 0.,
                     'dino_edge_weight': epoch_loss_weights.get('edge', 0.0) if pre.cross_view_alignment == 'dino' else 0.,
+                    'dino_edge_raw_weight': epoch_loss_weights.get('edge_raw_dino', 0.0) if pre.cross_view_alignment == 'dino' else 0.,
                     **({key: float(logs[key]) for key in (
                         'dino_edge_curriculum_hard_fraction', 'dino_edge_easy_pairs',
                         'dino_edge_hard_selected_pairs', 'dino_edge_selected_pairs')}
@@ -2159,7 +2240,7 @@ def main():
                                       'jepa_relation_view', 'topology_', 'object_jepa_',
                                       'relation_health_', 'amsa_', 'tssa_', 'teacher_e_',
                                       'pre_edge_pairwise_cos', 'riemannian_',
-                                      'intra_scene_energy_', 'raw_vcr_'))
+                                      'intra_scene_energy_', 'raw_vcr_', 'raw_mean_anchor'))
                                   or (pre.cross_view_alignment == 'dino' and key.startswith(
                                       ('dino_', 'edge_prototype_', 'object_prototype_')))}
                     if pre.direction_weight > 0:
@@ -2174,7 +2255,7 @@ def main():
                     diagnostic.update(gradient_diagnostic)
                     with open(diagnostic_path, 'a') as handle:
                         handle.write(json.dumps(diagnostic, sort_keys=True) + '\n')
-                print('train_metrics', json.dumps(train_log, sort_keys=True),
+                print('train_metrics', json.dumps(console_log, sort_keys=True),
                       flush=True)
       if micro_count > 0:
         scale = float(a.accum_steps) / float(micro_count)

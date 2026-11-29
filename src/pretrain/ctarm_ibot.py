@@ -176,6 +176,27 @@ def sharpen_center(logits, center, temperature):
 
 
 @fp32_math
+@torch.no_grad()
+def sinkhorn_knopp_teacher(logits, temperature, num_iters=3):
+    """DINOv2 / SwAV Sinkhorn-Knopp balanced optimal transport on teacher logits."""
+    if logits.shape[0] == 0:
+        return logits.float()
+    if logits.shape[0] < 2:
+        return F.softmax(logits.float() / float(temperature), dim=-1)
+    scaled = (logits.float() - logits.float().amax(dim=-1, keepdim=True)) / float(temperature)
+    q = torch.exp(scaled).t().contiguous()  # [K, B]
+    k_dim, b_dim = q.shape
+    q /= q.sum().clamp_min(1e-12)
+    for _ in range(max(int(num_iters), 1)):
+        q /= q.sum(dim=1, keepdim=True).clamp_min(1e-12)
+        q /= float(k_dim)
+        q /= q.sum(dim=0, keepdim=True).clamp_min(1e-12)
+        q /= float(b_dim)
+    q *= float(b_dim)
+    return q.t().contiguous()
+
+
+@fp32_math
 def distillation_cross_entropy(student_logits, teacher_probs):
     return -(teacher_probs.detach()
              * F.log_softmax(student_logits, dim=-1)).sum(-1).mean()
@@ -386,13 +407,18 @@ def prototype_balance_loss(logits, temperature=0.1):
 
 
 @torch.no_grad()
-def prototype_usage(logits, temperature=0.07, center=None):
+def prototype_usage(logits, temperature=0.07, center=None,
+                    norm_mode='centering', sinkhorn_iters=3):
     """Normalized entropy and active-code ratio for collapse diagnostics."""
     if not logits.numel():
         zero = logits.new_zeros(())
         return zero, zero
-    centered = logits if center is None else logits - center
-    probability = F.softmax(centered / temperature, dim=-1).mean(0)
+    if norm_mode == 'sinkhorn':
+        probability = sinkhorn_knopp_teacher(
+            logits, temperature, sinkhorn_iters).mean(0)
+    else:
+        centered = logits if center is None else logits - center
+        probability = F.softmax(centered / temperature, dim=-1).mean(0)
     entropy = -(probability * probability.clamp_min(1e-8).log()).sum()
     entropy = entropy / math.log(max(logits.shape[-1], 2))
     active = (probability > (0.1 / logits.shape[-1])).float().mean()
@@ -410,6 +436,7 @@ class CTARMiBOT(nn.Module):
                  raw_vcr_covariance_weight=0.0,
                  intra_scene_energy_weight=0.0,
                  intra_scene_energy_rho=0.85,
+                 raw_mean_anchor_weight=0.0,
                  object_pre_weight=0.5, object_raw_transport_weight=0.0,
                  direction_weight=1.0,
                  direction_margin=0.10, direction_vector_weight=1.0,
@@ -459,6 +486,8 @@ class CTARMiBOT(nn.Module):
                  barlow_implementation='population',
                  barlow_require_visible_endpoints=False,
                  dino_visible_pairs_only=False,
+                 dino_teacher_norm='centering',
+                 dino_sinkhorn_iters=3,
                  jepa_diagnostics=False,
                  topology_masking_mode='edge_drop',
                  student_object_mask_ratios=(0.0, 0.5),
@@ -488,6 +517,7 @@ class CTARMiBOT(nn.Module):
                  dino_edge_curriculum=False,
                  dino_edge_min_visible_endpoints=0,
                  object_jepa_post_only=False,
+                 object_raw_dino_weight=0.,
                  edge_raw_dino_weight=0.,
                  amsa_rho=None, amsa_spectral_weight=1.0, tssa_settings=None):
         super().__init__()
@@ -522,6 +552,12 @@ class CTARMiBOT(nn.Module):
                 raise ValueError("Spectral targets require pure post-MMG and token JEPA")
         self.object_jepa_scope = str(object_jepa_scope)
         self.object_jepa_post_only = bool(object_jepa_post_only)
+        self.object_raw_dino_weight = float(object_raw_dino_weight)
+        if not math.isfinite(self.object_raw_dino_weight) or self.object_raw_dino_weight < 0:
+            raise ValueError('object_raw_dino_weight must be finite and nonnegative')
+        if self.object_raw_dino_weight > 0 and (
+                cross_view_alignment != 'dino' or topology_masking_mode != 'complementary_tokens'):
+            raise ValueError('Raw Object DINO requires complementary-token DINO')
         self.edge_raw_dino_weight = float(edge_raw_dino_weight)
         if not math.isfinite(self.edge_raw_dino_weight) or self.edge_raw_dino_weight < 0:
             raise ValueError('edge_raw_dino_weight must be finite and nonnegative')
@@ -532,6 +568,12 @@ class CTARMiBOT(nn.Module):
                 or dino_edge_min_visible_endpoints not in (0, 1, 2)):
             raise ValueError('dino_edge_min_visible_endpoints must be 0, 1 or 2')
         self.dino_edge_min_visible_endpoints = int(dino_edge_min_visible_endpoints)
+        self.dino_teacher_norm = str(dino_teacher_norm).lower()
+        if self.dino_teacher_norm not in ('centering', 'sinkhorn'):
+            raise ValueError('dino_teacher_norm must be centering or sinkhorn')
+        self.dino_sinkhorn_iters = int(dino_sinkhorn_iters)
+        if self.dino_sinkhorn_iters < 1:
+            raise ValueError('dino_sinkhorn_iters must be >= 1')
         self.object_jepa_masked_weight = float(object_jepa_masked_weight)
         self.object_jepa_visible_weight = float(object_jepa_visible_weight)
         self.object_pre_latent_weight = float(object_pre_latent_weight)
@@ -690,7 +732,12 @@ class CTARMiBOT(nn.Module):
                 or self.edge_equivariant_dim % 2 != 0):
             raise ValueError(
                 'edge_equivariant_dim must be an even value in [0, relation_dim)')
-        self.edge_invariant_dim = relation_dim - self.edge_equivariant_dim
+        if self.direction_raw_axis_dim > 0 and self.edge_equivariant_dim == 0:
+            # Keep semantic DINO strictly orthogonal to the reserved raw XY
+            # direction block [0 : 2*direction_raw_axis_dim].
+            self.edge_invariant_dim = relation_dim - 2 * self.direction_raw_axis_dim
+        else:
+            self.edge_invariant_dim = relation_dim - self.edge_equivariant_dim
         self.edge_direct_invariant = bool(edge_direct_invariant)
         self.edge_representation_dim = (
             self.edge_invariant_dim if self.edge_direct_invariant
@@ -884,6 +931,9 @@ class CTARMiBOT(nn.Module):
         self.intra_scene_energy_rho = float(intra_scene_energy_rho)
         if not 0.0 <= self.intra_scene_energy_rho <= 2.0:
             raise ValueError('intra_scene_energy_rho must be in [0, 2]')
+        self.raw_mean_anchor_weight = float(raw_mean_anchor_weight)
+        if not math.isfinite(self.raw_mean_anchor_weight) or self.raw_mean_anchor_weight < 0.0:
+            raise ValueError('raw_mean_anchor_weight must be finite and nonnegative')
         self.object_pre_weight = object_pre_weight
         self.object_raw_transport_weight = float(object_raw_transport_weight)
         self.direction_weight = direction_weight
@@ -1145,14 +1195,15 @@ class CTARMiBOT(nn.Module):
                 'edge_active_mask': ~edge_token_mask,
                 'topology_hops': self.structural_topology_hops,
             }
-        want_raw_node = self.object_jepa_post_only and head is self.student_head
-        want_raw_edge = self.edge_raw_dino_weight > 0 and head is self.student_head
+        want_raw_node = (self.object_jepa_post_only or self.object_raw_dino_weight > 0) and head is self.student_head
+        want_raw_edge = (self.edge_raw_dino_weight > 0 or self.direction_raw_axis_dim > 0) and head is self.student_head
         need_student_raw = (
             head is self.student_head
             and (self.raw_vcr_variance_weight > 0.0
                  or self.raw_vcr_covariance_weight > 0.0
                  or self.intra_scene_energy_weight > 0.0))
-        need_raw_node = want_raw_node or need_student_raw
+        need_student_raw_node = head is self.student_head and self.raw_mean_anchor_weight > 0.0
+        need_raw_node = want_raw_node or need_student_raw or need_student_raw_node
         need_raw_edge = want_raw_edge or need_student_raw
         if need_raw_node:
             mmg_kwargs['return_raw_node'] = True
@@ -1181,8 +1232,9 @@ class CTARMiBOT(nn.Module):
             extra['tssa_teacher_stats'] = stats
         raw_node = mmg_output[2] if need_raw_node else None
         raw_edge = mmg_output[2 + int(need_raw_node)] if need_raw_edge else None
-        if need_student_raw:
+        if need_student_raw or need_student_raw_node:
             extra['raw_node'] = raw_node
+        if need_student_raw:
             extra['raw_edge'] = raw_edge
         if want_raw_node:
             extra['object_post_jepa'] = (mmg.node_residual_norm(raw_node)
@@ -1492,6 +1544,13 @@ class CTARMiBOT(nn.Module):
             active = ~result
         return result
 
+    @torch.no_grad()
+    def _teacher_dino_probs(self, logits, center):
+        if self.dino_teacher_norm == 'sinkhorn':
+            return sinkhorn_knopp_teacher(
+                logits, self.teacher_temperature, self.dino_sinkhorn_iters)
+        return sharpen_center(logits, center, self.teacher_temperature)
+
     def _dino_pair(self, student1, student2, teacher1, teacher2,
                    student_projector, teacher_projector,
                    student_proto, teacher_proto, center,
@@ -1508,8 +1567,20 @@ class CTARMiBOT(nn.Module):
             t1, t2 = teacher_projector(teacher1), teacher_projector(teacher2)
             teacher_logits1 = teacher_proto(t1).float()
             teacher_logits2 = teacher_proto(t2).float()
-            p1 = sharpen_center(teacher_logits1, center, self.teacher_temperature)
-            p2 = sharpen_center(teacher_logits2, center, self.teacher_temperature)
+            if self.dino_teacher_norm == 'sinkhorn':
+                p1 = teacher_logits1.new_zeros(teacher_logits1.shape)
+                p2 = teacher_logits2.new_zeros(teacher_logits2.shape)
+                if valid2.any():
+                    p1[valid2] = sinkhorn_knopp_teacher(
+                        teacher_logits1[valid2], self.teacher_temperature,
+                        self.dino_sinkhorn_iters)
+                if valid1.any():
+                    p2[valid1] = sinkhorn_knopp_teacher(
+                        teacher_logits2[valid1], self.teacher_temperature,
+                        self.dino_sinkhorn_iters)
+            else:
+                p1 = sharpen_center(teacher_logits1, center, self.teacher_temperature)
+                p2 = sharpen_center(teacher_logits2, center, self.teacher_temperature)
         terms, selected_targets = [], []
         if valid1.any():
             terms.append(distillation_cross_entropy(
@@ -1571,7 +1642,7 @@ class CTARMiBOT(nn.Module):
             zero = student1.new_zeros(())
             count = result[3].new_tensor(result[3].shape[0] / 2.)
             with torch.no_grad():
-                probabilities = sharpen_center(result[3], center, self.teacher_temperature)
+                probabilities = self._teacher_dino_probs(result[3], center)
                 entropy = (-(probabilities * probabilities.clamp_min(1e-8).log()).sum(-1).mean()
                            if probabilities.shape[0] else zero)
             diagnostics = {'on_diag': zero, 'off_diag': zero,
@@ -1734,6 +1805,8 @@ class CTARMiBOT(nn.Module):
 
     def edge_invariant_input(self, edge):
         """Return the transferable raw invariant channel block."""
+        if self.direction_raw_axis_dim > 0 and self.edge_equivariant_dim == 0:
+            return edge[..., 2 * self.direction_raw_axis_dim:]
         return edge[..., :self.edge_invariant_dim]
 
     def edge_equivariant_input(self, edge):
@@ -2096,13 +2169,18 @@ class CTARMiBOT(nn.Module):
             enabled=float(weights.get('edge', 1.)) != 0. or raw_dino_enabled,
             auxiliary_students=auxiliary_edge)
         edge_raw_dino_loss = edge_barlow.get('auxiliary_loss', edge_loss.new_zeros(()))
+        obj_raw_dino_enabled = float(weights.get('object_raw_dino', self.object_raw_dino_weight)) > 0
+        auxiliary_object = ((edge1['object_post_jepa'], edge2['object_post_jepa'])
+                            if obj_raw_dino_enabled else None)
         object_loss, object_z1, object_z2, center_object, object_barlow = self._cross_view_pair(
             student_obj1, student_obj2, object1t_target, object2t_target,
             self.student_object_post, self.teacher_object_post,
             self.object_proto, self.teacher_object_proto,
             self.object_center, object_valid1, object_valid2,
             barlow_projector=self.student_barlow_object,
-            enabled=float(weights.get('object', 1.)) != 0.)
+            enabled=float(weights.get('object', 1.)) != 0. or obj_raw_dino_enabled,
+            auxiliary_students=auxiliary_object)
+        object_raw_dino_loss = object_barlow.get('auxiliary_loss', object_loss.new_zeros(()))
         object_semantic_group, center_object_semantic, \
             object_semantic_logits1, object_semantic_logits2, \
             object_semantic_stats = self._object_semantic_group_loss(
@@ -2332,10 +2410,17 @@ class CTARMiBOT(nn.Module):
             pre_s1 = self.student_object_pre(edge1["object_pre"])
             pre_s2 = self.student_object_pre(edge2["object_pre"])
             with torch.no_grad():
-                pre_t1 = self.teacher_object_pre(edge1t["object_pre"])
-                pre_t2 = self.teacher_object_pre(edge2t["object_pre"])
+                if self.topology_masking_mode == 'complementary_tokens' and object_local_w == 0.0:
+                    # Predict raw EMA object_pre directly (asymmetric JEPA predictor)
+                    # so an unregularized teacher MLP cannot collapse to a constant.
+                    pre_t1 = F.normalize(edge1t["object_pre"].float(), dim=-1)
+                    pre_t2 = F.normalize(edge2t["object_pre"].float(), dim=-1)
+                else:
+                    pre_t1 = self.teacher_object_pre(edge1t["object_pre"])
+                    pre_t2 = self.teacher_object_pre(edge2t["object_pre"])
         object_pre_loss = (
-            0.5 * (cosine_alignment(pre_s1, pre_t2) + cosine_alignment(pre_s2, pre_t1))
+            0.5 * (masked_cosine_alignment(pre_s1, pre_t2, object_valid1)
+                   + masked_cosine_alignment(pre_s2, pre_t1, object_valid2))
             if object_pre_w != 0.0 else zero)
         if self.object_neighbor_weight > 0:
             with torch.no_grad():
@@ -2540,7 +2625,19 @@ class CTARMiBOT(nn.Module):
                     axis_terms.append(weighted)
                     axis_raw_terms.append(raw)
                     axis_raw_parts.append(parts)
-                direction_axis = torch.stack(axis_terms).mean()
+                if self.direction_raw_axis_dim > 0 and 'edge_post_dino' in edge1:
+                    raw_dir_blocks = [self.student_direction.blocks(x['edge_post_dino'])
+                                      for x in (edge1, edge2)]
+                    raw_edge_axis_terms = []
+                    for blocks, targets in zip(raw_dir_blocks, direction_targets):
+                        weighted, _ = raw_axis_coordinate_loss(
+                            blocks, targets['unit'], targets['axis_weight'])
+                        raw_edge_axis_terms.append(weighted)
+                    direction_axis = 0.5 * (
+                        torch.stack(axis_terms).mean()
+                        + torch.stack(raw_edge_axis_terms).mean())
+                else:
+                    direction_axis = torch.stack(axis_terms).mean()
                 direction_axis_unweighted = torch.stack(axis_raw_terms).mean()
                 direction_axis_unweighted_parts = torch.stack(axis_raw_parts).mean(0)
             equivariant = 1.0 - (q2 * rotate_xy(q1, angle2 - angle1)).sum(-1)
@@ -2646,16 +2743,23 @@ class CTARMiBOT(nn.Module):
                              if prototype_balance_terms else
                              object1.new_zeros(()))
         edge_proto_entropy, edge_proto_active = prototype_usage(
-            center_edge, self.teacher_temperature, self.edge_center)
+            center_edge, self.teacher_temperature, self.edge_center,
+            norm_mode=self.dino_teacher_norm,
+            sinkhorn_iters=self.dino_sinkhorn_iters)
         object_proto_entropy, object_proto_active = prototype_usage(
-            center_object, self.teacher_temperature, self.object_center)
+            center_object, self.teacher_temperature, self.object_center,
+            norm_mode=self.dino_teacher_norm,
+            sinkhorn_iters=self.dino_sinkhorn_iters)
         triplet_proto_entropy, triplet_proto_active = prototype_usage(
-            center_triplet, self.teacher_temperature, self.triplet_center)
+            center_triplet, self.teacher_temperature, self.triplet_center,
+            norm_mode=self.dino_teacher_norm,
+            sinkhorn_iters=self.dino_sinkhorn_iters)
 
         variance_loss = covariance_loss = raw_variance_loss = zero
         raw_object_variance = raw_edge_variance = zero
         raw_vcr_variance_loss = raw_vcr_covariance_loss = zero
         intra_scene_energy_loss = intra_scene_obj_loss = intra_scene_edge_loss = zero
+        raw_mean_anchor_loss = zero
         intra_scene_stats = {
             'intra_scene_energy_obj_post': zero,
             'intra_scene_energy_obj_ref': zero,
@@ -2670,6 +2774,7 @@ class CTARMiBOT(nn.Module):
         raw_vcr_var_w = float(weights.get('raw_vcr_variance', self.raw_vcr_variance_weight))
         raw_vcr_cov_w = float(weights.get('raw_vcr_covariance', self.raw_vcr_covariance_weight))
         intra_energy_w = float(weights.get('intra_scene_energy', self.intra_scene_energy_weight))
+        raw_mean_anchor_w = float(weights.get('raw_mean_anchor', self.raw_mean_anchor_weight))
         if var_w != 0.0 or cov_w != 0.0:
             variance_terms, covariance_terms = [], []
             regularized_embeddings = [
@@ -2736,6 +2841,14 @@ class CTARMiBOT(nn.Module):
                 'intra_scene_energy_edge_ref': 0.5 * (edge_s1['ref_energy'] + edge_s2['ref_energy']),
                 'intra_scene_energy_edge_active': 0.5 * (edge_s1['active_fraction'] + edge_s2['active_fraction']),
             }
+        if raw_mean_anchor_w != 0.0 and 'raw_node' in edge1:
+            # Penalize the unit-sphere global mean offset ||mean(u)||_2^2
+            # (~ mean_pairwise_cosine of raw_node) that LayerNorm and scene-centering
+            # J_s cannot observe, preventing late-stage cone drift without norm collapse.
+            u1 = F.normalize(edge1['raw_node'].float(), dim=-1, eps=1e-6)
+            u2 = F.normalize(edge2['raw_node'].float(), dim=-1, eps=1e-6)
+            raw_mean_anchor_loss = 0.5 * (
+                u1.mean(dim=0).square().sum() + u2.mean(dim=0).square().sum())
         if raw_var_w != 0.0:
             # The transferable representation is the raw MMG output, not its
             # pre-training-only projector. A projector can otherwise absorb the
@@ -2771,6 +2884,7 @@ class CTARMiBOT(nn.Module):
             weights.get("edge", 1.0) * edge_loss
             + weights.get('edge_raw_dino', self.edge_raw_dino_weight) * edge_raw_dino_loss
             + weights.get("object", 1.0) * object_loss
+            + weights.get('object_raw_dino', self.object_raw_dino_weight) * object_raw_dino_loss
             + weights.get("triplet", 1.0) * triplet_loss
             + weights.get("object_pre", self.object_pre_weight)
             * object_pre_loss
@@ -2815,7 +2929,8 @@ class CTARMiBOT(nn.Module):
             * raw_variance_loss
             + raw_vcr_var_w * raw_vcr_variance_loss
             + raw_vcr_cov_w * raw_vcr_covariance_loss
-            + intra_energy_w * intra_scene_energy_loss)
+            + intra_energy_w * intra_scene_energy_loss
+            + raw_mean_anchor_w * raw_mean_anchor_loss)
         if self.amsa_rho is not None:
             collapse_regularization = collapse_regularization + self.amsa_spectral_weight * spectral_loss
         if self.tssa_full_view_cosine:
@@ -2838,6 +2953,7 @@ class CTARMiBOT(nn.Module):
         logs = {
             "loss": total.detach(), "edge_invariant": edge_loss.detach(),
             "edge_raw_dino": edge_raw_dino_loss.detach(),
+            "object_raw_dino": object_raw_dino_loss.detach(),
             "alignment_total": alignment_total.detach(),
             "proxy_total": proxy_total.detach(),
             "collapse_regularization": collapse_regularization.detach(),
@@ -2940,6 +3056,7 @@ class CTARMiBOT(nn.Module):
             "intra_scene_energy": intra_scene_energy_loss.detach(),
             "intra_scene_energy_obj_loss": intra_scene_obj_loss.detach(),
             "intra_scene_energy_edge_loss": intra_scene_edge_loss.detach(),
+            "raw_mean_anchor": raw_mean_anchor_loss.detach(),
             **intra_scene_stats,
             "_center_edge": center_edge,
             "_center_object": center_object,
@@ -2963,6 +3080,10 @@ class CTARMiBOT(nn.Module):
                 logs.update(dino_edge_raw_weight_applied=object1.new_tensor(
                     float(weights.get('edge_raw_dino', self.edge_raw_dino_weight))),
                     dino_edge_raw_visible_pairs=edge_barlow['samples'].detach())
+            if self.object_raw_dino_weight > 0:
+                logs.update(dino_object_raw_weight_applied=object1.new_tensor(
+                    float(weights.get('object_raw_dino', self.object_raw_dino_weight))),
+                    dino_object_raw_visible_pairs=object_barlow['samples'].detach())
             logs.update(edge_curriculum_stats)
         logs.update(prediction_diagnostics)
         if coupled_axes:

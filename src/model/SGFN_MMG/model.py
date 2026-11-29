@@ -95,7 +95,9 @@ class Mmgnet(BaseModel):
                 mconfig.get("POINT_MAE_CHECKPOINT", None),
                 output_dim=768,
                 load_pretrained=bool(
-                    mconfig.get("POINT_MAE_LOAD_PRETRAINED", True)))
+                    mconfig.get("POINT_MAE_LOAD_PRETRAINED", True)),
+                use_patch_normals=bool(
+                    mconfig.get("POINT_MAE_PATCH_NORMALS", False)))
         elif PointTransformerEncoder is not None and mconfig.get("OBJECT_BACKBONE", "pointtransformer") == "pointtransformer":
             self.obj_encoder = PointTransformerEncoder(in_channels=dim_point, latent_dim=768)
         elif mconfig.get("OBJECT_BACKBONE", "pointtransformer") == "pointnet":

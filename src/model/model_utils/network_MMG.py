@@ -501,6 +501,19 @@ class MMG(torch.nn.Module):
             raise ValueError('Context residual weight must be finite and in [0,1]')
         self.context_residual_weight.fill_(value)
 
+    @torch.no_grad()
+    def set_spectral_anchor_angles(self, node_theta, edge_theta):
+        """Set exact geodesic rotation angles for scheduled spectral_anchor mode."""
+        if not self.residual_enabled or self.residual_mode != 'spectral_anchor':
+            raise ValueError('Scheduled spectral anchor requires enabled spectral_anchor mode')
+        node_logit = self._residual_parameter_init(float(node_theta), self.node_residual_max)
+        self.node_residual_scale.fill_(node_logit)
+        self.node_residual_scale.requires_grad_(False)
+        if self.edge_residual_enabled:
+            edge_logit = self._residual_parameter_init(float(edge_theta), self.edge_residual_max)
+            self.edge_residual_scale.fill_(edge_logit)
+            self.edge_residual_scale.requires_grad_(False)
+
     def forward(self, obj_feature_3d, edge_feature_3d, edge_index, batch_ids,
                 obj_center=None, discriptor=None, istrain=False,
                 edge_active_mask=None, topology_hops=1,

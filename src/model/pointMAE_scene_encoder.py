@@ -23,10 +23,12 @@ def mae_patch_mask(centers, mask_ratio, mask_type='rand'):
 
 
 class ScenePointMAEEncoder(nn.Module):
-    def __init__(self, checkpoint=None, output_dim=768, load_pretrained=True):
+    def __init__(self, checkpoint=None, output_dim=768, load_pretrained=True,
+                 use_patch_normals=False):
         super().__init__()
         from src.model.pointMAE.models.Point_MAE import PointTransformer
-        self.encoder = PointTransformer()
+        self.use_patch_normals = bool(use_patch_normals)
+        self.encoder = PointTransformer(use_patch_normals=self.use_patch_normals)
         if load_pretrained:
             if not checkpoint:
                 raise ValueError(
@@ -103,11 +105,4 @@ class ScenePointMAEEncoder(nn.Module):
             raise ValueError('Visible MAE patches must match the object batch')
         # Encode visible patches only, BEFORE patch-encoder BatchNorm and
         # Transformer attention. Never regroup a cropped or upsampled cloud.
-        tokens = self.encoder.encoder(groups)
-        cls = self.encoder.cls_token.expand(len(tokens), -1, -1)
-        cls_pos = self.encoder.cls_pos.expand(len(tokens), -1, -1)
-        position = self.encoder.pos_embed(centers)
-        encoded = self.encoder.blocks(torch.cat((cls, tokens), 1),
-                                      torch.cat((cls_pos, position), 1))
-        encoded = self.encoder.norm(encoded)
-        return self.output(torch.cat((encoded[:, 0], encoded[:, 1:].max(1).values), -1))
+        return self.output(self.encoder.encode_patches(groups, centers))

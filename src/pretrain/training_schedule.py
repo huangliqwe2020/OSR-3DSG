@@ -63,11 +63,38 @@ def scheduled_teacher_mmg_residual_weight(epoch, total_epochs, config):
     return cosine_teacher_context_weight(epoch, total_epochs, start, end, hold)
 
 
+def scheduled_spectral_anchor_angles(epoch, config):
+    """Cosine geodesic rotation schedule for SOSA (node_theta, edge_theta).
+
+    Zero-indexed epoch, one-indexed start_epoch. Holds at *_start before
+    start_epoch, smoothly rotates along cosine to *_end over ramp_epochs,
+    and holds at *_end thereafter.
+    """
+    if not isinstance(config, dict):
+        raise ValueError('spectral_anchor_schedule must be a dictionary')
+    start_ep = int(config.get('start_epoch', 21))
+    ramp = int(config.get('ramp_epochs', 120))
+    n0 = float(config.get('node_start', 0.08))
+    n1 = float(config.get('node_end', 0.85))
+    e0 = float(config.get('edge_start', 0.08))
+    e1 = float(config.get('edge_end', 1.05))
+    if epoch < 0 or start_ep < 1 or ramp < 1:
+        raise ValueError('Invalid spectral_anchor_schedule epochs')
+    for val in (n0, n1, e0, e1):
+        if not math.isfinite(val) or not 0.0 < val < 0.5 * math.pi:
+            raise ValueError('Spectral anchor angles must lie strictly in (0, pi/2)')
+    if epoch + 1 < start_ep:
+        return n0, e0
+    progress = min(max((epoch + 1 - start_ep) / max(ramp - 1, 1), 0.0), 1.0)
+    blend = 0.5 * (1.0 - math.cos(math.pi * progress))
+    return n0 + (n1 - n0) * blend, e0 + (e1 - e0) * blend
+
+
 def scheduled_barlow_weights(epoch, config, base_weights):
     """One-indexed onset, updating only Object/Edge alignment weights.
 
     An absent schedule preserves the original behavior. The caller passes
-    these weights into loss_views so disabled Barlow heads are not executed.
+    these weights into loss_views so disabled Barlow/DINO heads are not executed.
     """
     weights = dict(base_weights)
     if config is None:
@@ -75,10 +102,9 @@ def scheduled_barlow_weights(epoch, config, base_weights):
     factor = scheduled_direction_weight(epoch, dict(config, max_weight=1.))
     for key in ('object', 'edge'):
         weights[key] = float(base_weights.get(key, 1.)) * factor
-    if 'edge_raw_dino' in base_weights:
-        weights['edge_raw_dino'] = float(base_weights['edge_raw_dino']) * factor
-    if 'edge_raw_dino' in base_weights:
-        weights['edge_raw_dino'] = float(base_weights['edge_raw_dino']) * factor
+    for key in ('object_raw_dino', 'edge_raw_dino', 'prototype_balance'):
+        if key in base_weights:
+            weights[key] = float(base_weights[key]) * factor
     return weights
 
 

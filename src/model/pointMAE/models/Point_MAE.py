@@ -8,12 +8,39 @@ from src.model.pointMAE.utils.checkpoint import get_missing_parameters_message, 
 from src.model.pointMAE.utils.logger import *
 
 
+@torch.no_grad()
+def compute_patch_normals(neighborhood, center):
+    """Estimate deterministic outward-oriented unit surface normals per KNN patch.
+
+    Args:
+        neighborhood: [B, G, M, 3] local point coordinates centered at patch center.
+        center: [B, G, 3] patch centers in centered object coordinates.
+    Returns:
+        normals: [B, G, 3] unit surface normals in the same dtype as neighborhood.
+    """
+    with torch.amp.autocast(device_type=neighborhood.device.type, enabled=False):
+        pts = neighborhood.float()
+        d = pts - pts.mean(dim=2, keepdim=True)
+        m = max(int(pts.shape[2]) - 1, 1)
+        cov = torch.matmul(d.transpose(-2, -1), d) / float(m)
+        eye = torch.eye(3, device=cov.device, dtype=cov.dtype)
+        cov = 0.5 * (cov + cov.transpose(-2, -1)) + 1e-6 * eye
+        _, eigvecs = torch.linalg.eigh(cov)
+        normals = eigvecs[..., :, 0]
+        normals = F.normalize(normals, dim=-1, eps=1e-6)
+        # Consistently orient normals outward relative to object centroid.
+        dot = (normals * center.float()).sum(dim=-1, keepdim=True)
+        sign = torch.where(dot >= 0.0, 1.0, -1.0)
+        return (normals * sign).to(neighborhood.dtype)
+
+
 class Encoder(nn.Module):   ## Embedding module
-    def __init__(self, encoder_channel):
+    def __init__(self, encoder_channel, in_chans=3):
         super().__init__()
         self.encoder_channel = encoder_channel
+        self.in_chans = int(in_chans)
         self.first_conv = nn.Sequential(
-            nn.Conv1d(3, 128, 1),
+            nn.Conv1d(self.in_chans, 128, 1),
             nn.BatchNorm1d(128),
             nn.ReLU(inplace=True),
             nn.Conv1d(128, 256, 1)
@@ -27,14 +54,14 @@ class Encoder(nn.Module):   ## Embedding module
 
     def forward(self, point_groups):
         '''
-            point_groups : B G N 3
+            point_groups : B G N C (C=3 or 6 with patch normals)
             -----------------
-            feature_global : B G C
+            feature_global : B G C_out
         '''
-        bs, g, n, _ = point_groups.shape
+        bs, g, n, c = point_groups.shape
         # Kernel-size-1 Conv1d is mathematically identical to channels-last F.linear,
         # avoiding cuDNN 1D-conv overhead and workspace spikes (~3.6x faster on Ampere).
-        x = point_groups.reshape(bs * g * n, 3)
+        x = point_groups.reshape(bs * g * n, c)
         c0, bn1, _, c3 = self.first_conv
         x = F.linear(x, c0.weight.squeeze(-1), c0.bias)
         x = F.batch_norm(x, bn1.running_mean, bn1.running_var, bn1.weight, bn1.bias,
@@ -213,7 +240,7 @@ class TransformerEncoder(nn.Module):
 # finetune model
 # @MODELS.register_module()
 class PointTransformer(nn.Module):
-    def __init__(self, **kwargs):
+    def __init__(self, use_patch_normals=False, **kwargs):
         super().__init__()
 
         self.trans_dim = 384
@@ -225,16 +252,18 @@ class PointTransformer(nn.Module):
         self.group_size = 32
         self.num_group = 64
         self.encoder_dims = 384
+        self.use_patch_normals = bool(use_patch_normals)
+        in_chans = 6 if self.use_patch_normals else 3
 
         self.group_divider = Group(num_group=self.num_group, group_size=self.group_size)
 
-        self.encoder = Encoder(encoder_channel=self.encoder_dims)
+        self.encoder = Encoder(encoder_channel=self.encoder_dims, in_chans=in_chans)
 
         self.cls_token = nn.Parameter(torch.zeros(1, 1, self.trans_dim))
         self.cls_pos = nn.Parameter(torch.randn(1, 1, self.trans_dim))
 
         self.pos_embed = nn.Sequential(
-            nn.Linear(3, 128),
+            nn.Linear(in_chans, 128),
             nn.GELU(),
             nn.Linear(128, self.trans_dim)
         )
@@ -321,18 +350,24 @@ class PointTransformer(nn.Module):
             if m.bias is not None:
                 nn.init.constant_(m.bias, 0)
 
-    def forward(self, pts, group_cache=None):
-
-        if group_cache is not None:
-            neighborhood, center = group_cache
+    def encode_patches(self, neighborhood, center):
+        if self.use_patch_normals:
+            normals = compute_patch_normals(neighborhood, center)
+            n_pts = neighborhood.shape[2]
+            group_in = torch.cat(
+                (neighborhood, normals.unsqueeze(2).expand(-1, -1, n_pts, -1)),
+                dim=-1,
+            )
+            pos_in = torch.cat((center, normals), dim=-1)
         else:
-            neighborhood, center = self.group_divider(pts)
-        group_input_tokens = self.encoder(neighborhood)  # B G N
+            group_in = neighborhood
+            pos_in = center
+        group_input_tokens = self.encoder(group_in)  # B G C
 
         cls_tokens = self.cls_token.expand(group_input_tokens.size(0), -1, -1)
         cls_pos = self.cls_pos.expand(group_input_tokens.size(0), -1, -1)
 
-        pos = self.pos_embed(center)
+        pos = self.pos_embed(pos_in)
 
         x = torch.cat((cls_tokens, group_input_tokens), dim=1)
         pos = torch.cat((cls_pos, pos), dim=1)
@@ -340,5 +375,11 @@ class PointTransformer(nn.Module):
         x = self.blocks(x, pos)
         x = self.norm(x)
         concat_f = torch.cat([x[:, 0], x[:, 1:].max(1)[0]], dim=-1)
-        # ret = self.cls_head_finetune(concat_f)
         return concat_f
+
+    def forward(self, pts, group_cache=None):
+        if group_cache is not None:
+            neighborhood, center = group_cache
+        else:
+            neighborhood, center = self.group_divider(pts)
+        return self.encode_patches(neighborhood, center)
